@@ -60,16 +60,12 @@ mutable struct TATeam{StateType}
     negative_clauses::Union{Matrix{StateType}, Nothing}
     positive_clauses_inverted::Union{Matrix{StateType}, Nothing}
     negative_clauses_inverted::Union{Matrix{StateType}, Nothing}
-    const positive_included_literals_idx::Matrix{UInt64}
-    const negative_included_literals_idx::Matrix{UInt64}
+    # Helper masks for fast evaluation
     const positive_included_literals::Matrix{UInt64}
     const negative_included_literals::Matrix{UInt64}
     const positive_included_literals_inverted::Matrix{UInt64}
     const negative_included_literals_inverted::Matrix{UInt64}
-    const positive_included_literals_sum::Memory{Int64}
-    const negative_included_literals_sum::Memory{Int64}
-    const positive_included_literals_sum_clamp::Memory{Int64}
-    const negative_included_literals_sum_clamp::Memory{Int64}
+
     const clause_size::Int64
     const include_limit::StateType
     const state_min::StateType
@@ -77,23 +73,19 @@ mutable struct TATeam{StateType}
 
     function TATeam{StateType}(clause_size::Int64, ta_clauses_num::Int64, include_limit::Int64, state_min::Int64, state_max::Int64) where StateType
         chunks_size = ceil(Int, clause_size / 64)
-        chunks_idx_size = ceil(Int, chunks_size / 64)
-        chunks_bits_size = ceil(Int, clause_size / 64) * 64
-        positive_clauses = fill(StateType(include_limit - 1), chunks_bits_size, ta_clauses_num)
-        negative_clauses = fill(StateType(include_limit - 1), chunks_bits_size, ta_clauses_num)
-        positive_clauses_inverted = fill(StateType(include_limit - 1), chunks_bits_size, ta_clauses_num)
-        negative_clauses_inverted = fill(StateType(include_limit - 1), chunks_bits_size, ta_clauses_num)
-        positive_included_literals_idx = fill(zero(UInt64), chunks_idx_size, ta_clauses_num)
-        negative_included_literals_idx = fill(zero(UInt64), chunks_idx_size, ta_clauses_num)
+        # Initialize clauses to include_limit - 1 (exclude but close to include) or just include_limit (include)
+        # Standard TM init is often random or center. Here we follow CoTM: action_threshold - 1
+        positive_clauses = fill(StateType(include_limit - 1), chunks_size * 64, ta_clauses_num)
+        negative_clauses = fill(StateType(include_limit - 1), chunks_size * 64, ta_clauses_num)
+        positive_clauses_inverted = fill(StateType(include_limit - 1), chunks_size * 64, ta_clauses_num)
+        negative_clauses_inverted = fill(StateType(include_limit - 1), chunks_size * 64, ta_clauses_num)
+
         positive_included_literals = fill(zero(UInt64), chunks_size, ta_clauses_num)
         negative_included_literals = fill(zero(UInt64), chunks_size, ta_clauses_num)
         positive_included_literals_inverted = fill(zero(UInt64), chunks_size, ta_clauses_num)
         negative_included_literals_inverted = fill(zero(UInt64), chunks_size, ta_clauses_num)
-        positive_included_literals_sum = zeros(Int64, ta_clauses_num)
-        negative_included_literals_sum = zeros(Int64, ta_clauses_num)
-        positive_included_literals_sum_clamp = zeros(Int64, ta_clauses_num)
-        negative_included_literals_sum_clamp = zeros(Int64, ta_clauses_num)
-        return new{StateType}(positive_clauses, negative_clauses, positive_clauses_inverted, negative_clauses_inverted, positive_included_literals_idx, negative_included_literals_idx, positive_included_literals, negative_included_literals, positive_included_literals_inverted, negative_included_literals_inverted, positive_included_literals_sum, negative_included_literals_sum, positive_included_literals_sum_clamp, negative_included_literals_sum_clamp, clause_size, include_limit, state_min, state_max)
+
+        return new{StateType}(positive_clauses, negative_clauses, positive_clauses_inverted, negative_clauses_inverted, positive_included_literals, negative_included_literals, positive_included_literals_inverted, negative_included_literals_inverted, clause_size, include_limit, state_min, state_max)
     end
 end
 
@@ -135,263 +127,299 @@ mutable struct TMClassifier{ClassType, N, I, TMType}
     end
 end
 
-
-@inline function check_clause(tm::TMClassifier{<:Any, <:Any, I}, x::TMInput, literals::SubArray{UInt64}, literals_inverted::SubArray{UInt64}, literals_sum_clamp::Int64, literals_idx::SubArray{UInt64})::Int64 where I
-    c::Int64 = 0
-    p_idx = pointer(literals_idx, 1)
-    p_chunks = pointer(x.chunks, 1)
-    p_lits = pointer(literals, 1)
-    p_lits_inv = pointer(literals_inverted, 1)
-    @inbounds for i in 1:I
-        (c >= literals_sum_clamp) && return 0  # helps for huge inputs
-        idx = unsafe_load(p_idx, i)
-        base::Int64 = i * 64 - 63
-        # @inbounds while idx != 0
-        #     n::Int64 = trailing_zeros(idx)
-        #     chunk_idx::Int64 = base + n
-        #     x_chunk = unsafe_load(p_chunks, chunk_idx)
-        #     lit = unsafe_load(p_lits, chunk_idx)
-        #     lit_inv = unsafe_load(p_lits_inv, chunk_idx)
-        #     val = (~x_chunk & lit) | (x_chunk & lit_inv)
-        #     c += count_ones(val)
-        #     idx &= idx - 1
-        # end
-        @inbounds for n in 0:63  # Faster on a big sparse inputs
-            (idx & (1 << n)) == zero(UInt64) && continue
-            chunk_idx::Int64 = base + n
-            x_chunk = unsafe_load(p_chunks, chunk_idx)
-            lit = unsafe_load(p_lits, chunk_idx)
-            lit_inv = unsafe_load(p_lits_inv, chunk_idx)
-            val = (~x_chunk & lit) | (x_chunk & lit_inv)
-            c += count_ones(val)
-        end
-    end
-    return max(literals_sum_clamp - c, 0)
-end
-
-
-@inline function check_clause(tm::TMClassifier{<:Any, N}, x::TMInput, literals::SubArray{UInt64}, literals_inverted::SubArray{UInt64}, literals_sum_clamp::Int64)::Int64 where N
-    c::Int64 = 0
+# Evaluate0: Calculate errors.
+# Returns (errors, included_literals_count)
+@inline function evaluate_clause(tm::TMClassifier{<:Any, N}, x::TMInput, literals::SubArray{UInt64}, literals_inverted::SubArray{UInt64})::Tuple{Int, Int} where N
+    errors::Int = 0
+    included::Int = 0
     @inbounds for i in 1:N
-        val = (~x.chunks[i] & literals[i]) | (x.chunks[i] & literals_inverted[i])
-        c += count_ones(val)
+        # Literal is active (included) if bit is set in literals/literals_inverted mask
+        # Error if (Active AND InputMismatch)
+        # InputMismatch for normal literal: x bit is 0
+        # InputMismatch for inverted literal: x bit is 1
+
+        # lit_mask: 1 where literal is included.
+        # x.chunks: 1 where input is true.
+
+        # Error condition for normal literal: included (1) AND input (0) -> (lit & ~x)
+        # Error condition for inverted literal: included (1) AND input (1) -> (lit_inv & x)
+
+        l = literals[i]
+        li = literals_inverted[i]
+
+        val = (l & ~x.chunks[i]) | (li & x.chunks[i])
+        errors += count_ones(val)
+        included += count_ones(l) + count_ones(li)
     end
-    return max(literals_sum_clamp - c, 0)
+    return errors, included
 end
 
-
-function vote(tm::TMClassifier, ta::TATeam, x::TMInput; index::Bool=false)::Tuple{Int64, Int64}
+# "Hard" Vote (Vote0): returns 1 if errors <= LF, else 0
+function vote(tm::TMClassifier, ta::TATeam, x::TMInput)::Tuple{Int64, Int64}
     pos::Int64 = 0
     neg::Int64 = 0
-    if index
-        @inbounds @simd for i in eachindex(ta.positive_included_literals_sum_clamp)
-            pos += check_clause(tm, x, @view(ta.positive_included_literals[:, i]), @view(ta.positive_included_literals_inverted[:, i]), ta.positive_included_literals_sum_clamp[i], @view(ta.positive_included_literals_idx[:, i]))
-            neg += check_clause(tm, x, @view(ta.negative_included_literals[:, i]), @view(ta.negative_included_literals_inverted[:, i]), ta.negative_included_literals_sum_clamp[i], @view(ta.negative_included_literals_idx[:, i]))
+
+    # We iterate over clauses.
+    # ta.positive_included_literals is Matrix{UInt64} (chunks x clauses)
+
+    num_clauses = size(ta.positive_included_literals, 2)
+
+    @inbounds for i in 1:num_clauses
+        # Check positive clauses (Weight +1 if active)
+        err_p, _ = evaluate_clause(tm, x, @view(ta.positive_included_literals[:, i]), @view(ta.positive_included_literals_inverted[:, i]))
+        if err_p <= tm.LF
+            pos += 1
         end
-    else
-        @inbounds @simd for i in eachindex(ta.positive_included_literals_sum_clamp)
-            pos += check_clause(tm, x, @view(ta.positive_included_literals[:, i]), @view(ta.positive_included_literals_inverted[:, i]), ta.positive_included_literals_sum_clamp[i])
-            neg += check_clause(tm, x, @view(ta.negative_included_literals[:, i]), @view(ta.negative_included_literals_inverted[:, i]), ta.negative_included_literals_sum_clamp[i])
+
+        # Check negative clauses (Weight -1 if active)
+        err_n, _ = evaluate_clause(tm, x, @view(ta.negative_included_literals[:, i]), @view(ta.negative_included_literals_inverted[:, i]))
+        if err_n <= tm.LF
+            neg += 1
         end
     end
     return pos, neg
 end
 
-
-@inline function aux_update(tm::TMClassifier{<:Any, N}, ta::TATeam{StateType}, j::Int64, c::SubArray{StateType}, ci::SubArray{StateType}, literals::SubArray{UInt64}, literals_inverted::SubArray{UInt64}, literals_sum::Memory{Int64}, literals_sum_clamp::Memory{Int64}, literals_idx::SubArray{UInt64}) where {N, StateType}
-    limit, LF, lsum = ta.include_limit, tm.LF, 0
+# Helper to sync the bitmasks (literals/inverted) with the state arrays (c/ci) after updates
+@inline function sync_masks!(tm::TMClassifier{<:Any, N}, ta::TATeam{StateType}, clause_idx::Int,
+                             c::SubArray{StateType}, ci::SubArray{StateType},
+                             literals::SubArray{UInt64}, literals_inverted::SubArray{UInt64}) where {N, StateType}
+    limit = ta.include_limit
     last_N = 63 - ((N << 6) - ta.clause_size)
-    idx_mask = zero(UInt64)
+
     @inbounds for i in 1:N
         a, b = zero(UInt64), zero(UInt64)
         base = (i - 1) << 6
         stop_bit = (i == N) ? last_N : 63
+
+        # Vectorize? The loop is small (64 iterations), compiler often handles this well.
         @simd for ii in 0:stop_bit
             bit = one(UInt64) << ii
-            a |= (c[base + ii + 1] >= limit) ? bit : zero(UInt64)
-            b |= (ci[base + ii + 1] >= limit) ? bit : zero(UInt64)
+            # Update masks based on state
+            if c[base + ii + 1] >= limit
+                a |= bit
+            end
+            if ci[base + ii + 1] >= limit
+                b |= bit
+            end
         end
-        literals[i], literals_inverted[i] = a, b
-        lsum += count_ones(a) + count_ones(b)
-
-        # Update index
-        if (a | b) != 0
-            idx_mask |= (one(UInt64) << ((i - 1) & 63))
-        end
-        if (i & 63) == 0 || i == N
-            literals_idx[(i - 1) >> 6 + 1] = idx_mask
-            idx_mask = zero(UInt64)
-        end
+        literals[i] = a
+        literals_inverted[i] = b
     end
-    literals_sum[j] = lsum
-    literals_sum_clamp[j] = ifelse(0 < lsum < LF, lsum, LF)
 end
 
+# Deterministic Fit (Fit0)
+# need > 0: Target Class (Strengthen)
+# need < 0: Incorrect Predicted Class (Weaken)
+function fit0!(tm::TMClassifier{<:Any, N}, ta::TATeam{StateType}, x::TMInput, need::Int) where {N, StateType}
+    num_clauses = size(ta.positive_included_literals, 2)
 
-function feedback!(tm::TMClassifier{<:Any, N}, ta::TATeam{StateType}, x::TMInput, clauses1::Matrix{StateType}, clauses_inverted1::Matrix{StateType}, clauses2::Matrix{StateType}, clauses_inverted2::Matrix{StateType}, literals1::Matrix{UInt64}, literals_inverted1::Matrix{UInt64}, literals2::Matrix{UInt64}, literals_inverted2::Matrix{UInt64}, literals1_sum::Memory{Int64}, literals1_sum_clamp::Memory{Int64}, literals2_sum::Memory{Int64}, literals2_sum_clamp::Memory{Int64}, literals1_idx::Matrix{UInt64}, literals2_idx::Matrix{UInt64}, positive::Bool, index::Bool) where {N, StateType}
-    v::Int64 = clamp(-(vote(tm, ta, x, index=index)...), -tm.T, tm.T)
-    update::Float64 = ifelse(positive, tm.T - v, tm.T + v) / (tm.T * 2)
+    # Process Positive Polarity Clauses
+    @inbounds for j in 1:num_clauses
+        c = view(ta.positive_clauses, :, j)
+        ci = view(ta.positive_clauses_inverted, :, j)
+        l = view(ta.positive_included_literals, :, j)
+        li = view(ta.positive_included_literals_inverted, :, j)
 
-    # Feedback 1
-    @inbounds for (j, (c, ci, l1, li1, l1_idx)) in enumerate(zip(eachcol(clauses1), eachcol(clauses_inverted1), eachcol(literals1), eachcol(literals_inverted1), eachcol(literals1_idx)))
-        if rand() < update
-            if (index ? check_clause(tm, x, l1, li1, literals1_sum_clamp[j], l1_idx) : check_clause(tm, x, l1, li1, literals1_sum_clamp[j])) > 0
-                if literals1_sum[j] < tm.L
-                    # @inbounds for i = 1:ta.clause_size
-                    #     if (x.x[i] == true) && (c[i] < ta.state_max)
-                    #         c[i] += one(StateType)
-                    #     end
-                    #     if (x.x[i] == false) && (ci[i] < ta.state_max)
-                    #         ci[i] += one(StateType)
-                    #     end
-                    # end
-                    @inbounds @simd for i in 1:N
-                        pos::UInt64 = x.chunks[i]
-                        neg::UInt64 = ~x.chunks[i]
-                        base::Int64 = i * 64 - 63
-                        # Fast iterate over ones
-                        @inbounds while pos != zero(UInt64)
-                            ii::Int64 = trailing_zeros(pos)
-                            iii::Int64 = base + ii
-                            c[iii] += (c[iii] < ta.state_max)
-                            # l1[i] &= ~(1 << ii)
-                            # l1[i] |= (c[iii] >= ta.include_limit) << ii
-                            pos &= pos - one(UInt64)
-                        end
-                        @inbounds while neg != zero(UInt64)
-                            ii::Int64 = trailing_zeros(neg)
-                            iii::Int64 = base + ii
-                            ci[iii] += (ci[iii] < ta.state_max)
-                            # li1[i] &= ~(1 << ii)
-                            # li1[i] |= (ci[iii] >= ta.include_limit) << ii
-                            neg &= neg - one(UInt64)
-                        end
-                    end
-                end
-                # @inbounds for i = 1:ta.clause_size
-                #     # No random
-                #     if (x.x[i] == false) && (c[i] < ta.include_limit) && (c[i] > ta.state_min)
-                #         c[i] -= one(StateType)
-                #     end
-                #     # No random
-                #     if (x.x[i] == true) && (ci[i] < ta.include_limit) && (ci[i] > ta.state_min)
-                #         ci[i] -= one(StateType)
-                #     end
-                # end
-                @inbounds @simd for i in 1:N
-                    pos::UInt64 = ~x.chunks[i] & ~l1[i]
-                    neg::UInt64 = x.chunks[i] & ~li1[i]
-                    base::Int64 = i * 64 - 63
-                    # Fast iterate over ones
-                    @inbounds while pos != zero(UInt64)
-                        ii::Int64 = trailing_zeros(pos)
-                        iii::Int64 = base + ii
-                        c[iii] -= (c[iii] > ta.state_min)
-                        # l1[i] &= ~(1 << ii)
-                        # l1[i] |= (c[iii] >= ta.include_limit) << ii
-                        pos &= pos - one(UInt64)
-                    end
-                    @inbounds while neg != zero(UInt64)
-                        ii::Int64 = trailing_zeros(neg)
-                        iii::Int64 = base + ii
-                        ci[iii] -= (ci[iii] > ta.state_min)
-                        # li1[i] &= ~(1 << ii)
-                        # li1[i] |= (ci[iii] >= ta.include_limit) << ii
-                        neg &= neg - one(UInt64)
-                    end
-                end
-            else
-                @inbounds for _ in 1:tm.s
-                    i = rand(1:ta.clause_size)  # Here's one random only.
-                    c[i] -= (c[i] > ta.state_min)
-                    # d, r = divrem(i + 63, 64)
-                    # l1[d] &= ~(1 << r)
-                    # l1[d] |= (c[i] >= ta.include_limit) << r
-                    i = rand(1:ta.clause_size)  # And here's another.
-                    ci[i] -= (ci[i] > ta.state_min)
-                    # d, r = divrem(i + 63, 64)
-                    # li1[d] &= ~(1 << r)
-                    # li1[d] |= (ci[i] >= ta.include_limit) << r
+        errors, included = evaluate_clause(tm, x, l, li)
+        term_active = errors <= tm.LF
+        can_grow = included <= tm.L
+
+        # CoTM Logic for Positive Polarity Clause (Weight +1)
+        # If need > 0 (Target):
+        #   Reinforce if Term Active AND Literal Match AND Can Grow
+        #   Decay if NOT (Term Active AND Literal Match)
+        # If need < 0 (Predicted):
+        #   Weaken if Term Active AND Literal Mismatch (exclusion)
+
+        if need > 0
+            # Target Class Update
+            @inbounds @simd for i in 1:N
+                pos_input = x.chunks[i]
+                neg_input = ~x.chunks[i]
+                base = i * 64 - 63
+
+                # Bits
+                # Literal Match (Normal): included & input
+                # Literal Match (Inverted): included & !input
+
+                # We iterate bits.
+
+                # Logic per feature k:
+                # literal = (is_negated ? !input : input)
+                # match = literal (since we want the literal to evaluate to true)
+                #
+                # if term_active and match and can_grow: state += 1
+                # else: state -= 1
+
+                # Optimization: Iterate all bits
+                # Since we update almost all states (either + or -), we loop 0:63
+
+                current_l = l[i]
+                current_li = li[i]
+
+                # Iterate 64 bits
+                w_pos = pos_input
+                w_neg = neg_input
+
+                for ii in 0:63
+                     idx = base + ii
+                     bit = one(UInt64) << ii
+                     input_bit = (w_pos & bit) != 0
+
+                     # Normal Literal (Non-Negated)
+                     # match = input_bit
+                     if term_active && input_bit && can_grow
+                         if c[idx] < ta.state_max; c[idx] += one(StateType); end
+                     else
+                         if c[idx] > ta.state_min; c[idx] -= one(StateType); end
+                     end
+
+                     # Inverted Literal (Negated)
+                     # match = !input_bit
+                     if term_active && !input_bit && can_grow
+                         if ci[idx] < ta.state_max; ci[idx] += one(StateType); end
+                     else
+                         if ci[idx] > ta.state_min; ci[idx] -= one(StateType); end
+                     end
                 end
             end
-            aux_update(tm, ta, j, c, ci, l1, li1, literals1_sum, literals1_sum_clamp, l1_idx)
+        elseif need < 0
+            # Predicted Class Update (Weaken)
+            # if need < 0 and term and !literal and excluded
+            #   automaton += 1
+            if term_active
+                 @inbounds @simd for i in 1:N
+                    pos_input = x.chunks[i]
+                    base = i * 64 - 63
+
+                    for ii in 0:63
+                        idx = base + ii
+                        input_bit = (pos_input >> ii) & 1 == 1
+
+                        # Normal Literal
+                        # !literal => !input_bit
+                        # excluded => c[idx] < limit
+                        if !input_bit && c[idx] < ta.include_limit
+                            if c[idx] < ta.state_max; c[idx] += one(StateType); end
+                        end
+
+                        # Inverted Literal
+                        # !literal => !(!input_bit) => input_bit
+                        # excluded => ci[idx] < limit
+                        if input_bit && ci[idx] < ta.include_limit
+                            if ci[idx] < ta.state_max; ci[idx] += one(StateType); end
+                        end
+                    end
+                end
+            end
         end
+        # Sync masks after update
+        sync_masks!(tm, ta, j, c, ci, l, li)
     end
-    # Feedback 2
-    @inbounds for (j, (c, ci, l2, li2, l2_idx)) in enumerate(zip(eachcol(clauses2), eachcol(clauses_inverted2), eachcol(literals2), eachcol(literals_inverted2), eachcol(literals2_idx)))
-        if rand() < update
-            if (index ? check_clause(tm, x, l2, li2, literals2_sum_clamp[j], l2_idx) : check_clause(tm, x, l2, li2, literals2_sum_clamp[j])) > 0
-                # @inbounds for i = 1:ta.clause_size
-                #     if (x.x[i] == false) && (c[i] < ta.include_limit)
-                #         c[i] += one(StateType)
-                #     end
-                #     if (x.x[i] == true) && (ci[i] < ta.include_limit)
-                #         ci[i] += one(StateType)
-                #     end
-                # end
-                @inbounds @simd for i in 1:N
-                    pos::UInt64 = ~x.chunks[i] & ~l2[i]
-                    neg::UInt64 = x.chunks[i] & ~li2[i]
-                    base::Int64 = i * 64 - 63
-                    # Fast iterate over ones
-                    @inbounds while pos != zero(UInt64)
-                        ii::Int64 = trailing_zeros(pos)
-                        iii::Int64 = base + ii
-                        c[iii] += one(StateType)
-                        # l2[i] &= ~(1 << ii)
-                        # l2[i] |= (c[iii] >= ta.include_limit) << ii
-                        pos &= pos - one(UInt64)
-                    end
-                    @inbounds while neg != zero(UInt64)
-                        ii::Int64 = trailing_zeros(neg)
-                        iii::Int64 = base + ii
-                        ci[iii] += one(StateType)
-                        # li2[i] &= ~(1 << ii)
-                        # li2[i] |= (ci[iii] >= ta.include_limit) << ii
-                        neg &= neg - one(UInt64)
+
+    # Process Negative Polarity Clauses (Weight -1)
+    # Logic is inverted relative to positive clauses?
+    # In CoTM Zig, clauses have weights.
+    # Here, 'Negative Clauses' act as voting -1.
+    # If need > 0 (Target), we want vote to be higher. Negative clauses reduce vote.
+    # So we want to WEAKEN Negative Clauses if they are active.
+    # If need < 0 (Predicted), we want vote to be lower. Negative clauses reduce vote.
+    # So we want to STRENGTHEN Negative Clauses.
+
+    # Mapping CoTM "weights" logic to 2-team logic:
+    # Target (need > 0): Treat 'Negative Clauses' like Predicted update (Weaken).
+    # Predicted (need < 0): Treat 'Negative Clauses' like Target update (Strengthen).
+
+    @inbounds for j in 1:num_clauses
+        c = view(ta.negative_clauses, :, j)
+        ci = view(ta.negative_clauses_inverted, :, j)
+        l = view(ta.negative_included_literals, :, j)
+        li = view(ta.negative_included_literals_inverted, :, j)
+
+        errors, included = evaluate_clause(tm, x, l, li)
+        term_active = errors <= tm.LF
+        can_grow = included <= tm.L
+
+        # Invert 'need' logic for negative team
+        if need > 0 # Target: We want total vote UP. Neg clauses pull DOWN. So SUPPRESS them.
+             if term_active
+                 @inbounds @simd for i in 1:N
+                    pos_input = x.chunks[i]
+                    base = i * 64 - 63
+                    for ii in 0:63
+                        idx = base + ii
+                        input_bit = (pos_input >> ii) & 1 == 1
+                        if !input_bit && c[idx] < ta.include_limit
+                            if c[idx] < ta.state_max; c[idx] += one(StateType); end
+                        end
+                        if input_bit && ci[idx] < ta.include_limit
+                            if ci[idx] < ta.state_max; ci[idx] += one(StateType); end
+                        end
                     end
                 end
-                aux_update(tm, ta, j, c, ci, l2, li2, literals2_sum, literals2_sum_clamp, l2_idx)
+            end
+        elseif need < 0 # Predicted: We want total vote DOWN. Neg clauses pull DOWN. So REINFORCE them.
+            @inbounds @simd for i in 1:N
+                pos_input = x.chunks[i]
+                base = i * 64 - 63
+                for ii in 0:63
+                     idx = base + ii
+                     input_bit = (pos_input >> ii) & 1 == 1
+
+                     if term_active && input_bit && can_grow
+                         if c[idx] < ta.state_max; c[idx] += one(StateType); end
+                     else
+                         if c[idx] > ta.state_min; c[idx] -= one(StateType); end
+                     end
+
+                     if term_active && !input_bit && can_grow
+                         if ci[idx] < ta.state_max; ci[idx] += one(StateType); end
+                     else
+                         if ci[idx] > ta.state_min; ci[idx] -= one(StateType); end
+                     end
+                end
             end
         end
+        sync_masks!(tm, ta, j, c, ci, l, li)
     end
 end
 
 
 function train_and_monitor!(tm::TMClassifier{ClassType}, x_train::Vector{TMInput}, y_train::Vector{ClassType}, x_test::Vector{TMInput}, y_test::Vector{ClassType}, epochs::Int64; test_every::Int64=10000, index::Bool=false) where ClassType
     @printf("Time(s) | Epoch | Progress | Train Acc. | Test Acc.  | Best Acc.  | Fit Rate   | Test Rate\n")
-    
+
     len = length(y_train)
     total_samples = len * epochs
     trained_count = 0
     best_acc = 0.0
     start_time = time()
-    
+
     correct = Atomic{Int}(0)
-    
+
     for epoch in 1:epochs
         p = randperm(len)
         for i in 1:test_every:len
             limit = min(i + test_every - 1, len)
             batch_idxs = view(p, i:limit)
             batch_size = length(batch_idxs)
-            
+
             t_start = time()
             atomic_xchg!(correct, 0)
             @threads for idx in batch_idxs
                 x, y = x_train[idx], y_train[idx]
-                if predict(tm, x, index=index) == y
+                if predict(tm, x) == y
                     atomic_add!(correct, 1)
                 end
-                train!(tm, x, y, index=index)
+                train!(tm, x, y)
             end
             t_fit = time() - t_start
-            
+
             trained_count += batch_size
             train_acc = correct[] / batch_size * 100
 
             t_start = time()
-            acc = accuracy(predict(tm, x_test, index=index), y_test) * 100
+            acc = accuracy(predict(tm, x_test), y_test) * 100
             t_test = time() - t_start
 
             best_acc = max(best_acc, acc)
@@ -405,16 +433,19 @@ end
 
 
 function predict(tm::TMClassifier{ClassType}, x::TMInput; index::Bool=false)::ClassType where ClassType <: Bool
-    pos, neg = vote(tm, tm.clauses, x, index=index)
-    return pos > neg
+    pos, neg = vote(tm, tm.clauses, x)
+    # Binary: vote = pos - neg. if > 0, true.
+    return (pos - neg) > 0
 end
 
 
 function predict(tm::TMClassifier{ClassType}, x::TMInput; index::Bool=false)::ClassType where ClassType
     best_vote::Int64 = typemin(Int64)
-    best_cls::ClassType = typemin(ClassType)
+    best_cls::ClassType = first(keys(tm.clauses))
+
     @inbounds for (cls, ta) in tm.clauses
-        v::Int64 = -(vote(tm, ta, x, index=index)...)
+        p, n = vote(tm, ta, x)
+        v = p - n
         if v > best_vote
             best_vote = v
             best_cls = cls
@@ -423,20 +454,9 @@ function predict(tm::TMClassifier{ClassType}, x::TMInput; index::Bool=false)::Cl
     return best_cls
 end
 
-# function predict(tm::TMClassifier{ClassType}, x::TMInput; index::Bool=false)::ClassType where ClassType
-#     best_vote::Int64 = typemin(Int64)
-#     best_cls::ClassType = typemin(ClassType)
-#     @inbounds for (cls, ta) in tm.clauses
-#         v::Int64 = -(vote(tm, ta, x, index=index)...)
-#         best_cls = ifelse(v > best_vote, cls, best_cls)
-#         best_vote = ifelse(v > best_vote, v, best_vote)
-#     end
-#     return best_cls
-# end
-
 
 function predict(tm::TMClassifier{ClassType}, X::Vector{TMInput}; index::Bool=true)::Vector{ClassType} where ClassType
-    predicted::Vector{ClassType} = Vector{ClassType}(undef, length(X))  # Predefine vector for @threads access
+    predicted::Vector{ClassType} = Vector{ClassType}(undef, length(X))
     @threads for i in eachindex(X)
         predicted[i] = predict(tm, X[i], index=index)
     end
@@ -449,52 +469,54 @@ function accuracy(predicted::Vector{T}, Y::Vector{T})::Float64 where T
     return sum(@inbounds p === y for (p, y) in zip(predicted, Y); init=0) / length(Y)
 end
 
-
+# Fit0 Logic: Predict first, then deterministic update
 function train!(tm::TMClassifier{ClassType}, x::TMInput, y::ClassType; index::Bool=false) where ClassType <: Bool
-    ta = tm.clauses
-    if y == true
-        feedback!(tm, ta, x, ta.positive_clauses, ta.positive_clauses_inverted, ta.negative_clauses, ta.negative_clauses_inverted, ta.positive_included_literals, ta.positive_included_literals_inverted, ta.negative_included_literals, ta.negative_included_literals_inverted, ta.positive_included_literals_sum, ta.positive_included_literals_sum_clamp, ta.negative_included_literals_sum, ta.negative_included_literals_sum_clamp, ta.positive_included_literals_idx, ta.negative_included_literals_idx, true, index)
-    else
-        feedback!(tm, ta, x, ta.negative_clauses, ta.negative_clauses_inverted, ta.positive_clauses, ta.positive_clauses_inverted, ta.negative_included_literals, ta.negative_included_literals_inverted, ta.positive_included_literals, ta.positive_included_literals_inverted, ta.negative_included_literals_sum, ta.negative_included_literals_sum_clamp, ta.positive_included_literals_sum, ta.positive_included_literals_sum_clamp, ta.negative_included_literals_idx, ta.positive_included_literals_idx, false, index)
+    # Binary case
+    # Predict
+    pred = predict(tm, x)
+
+    if pred != y
+        # Target is y.
+        # If y is true (1), need > 0.
+        # If y is false (0), target is negative team?
+        # In binary TM: One team.
+        # If y=true: need +1. If y=false: need -1.
+
+        need = (y == true) ? 1 : -1
+        fit0!(tm, tm.clauses, x, need)
     end
 end
 
 
 function train!(tm::TMClassifier{ClassType}, x::TMInput, y::ClassType; index::Bool=false) where ClassType
-    ta1::TATeam = tm.clauses[y]
-    feedback!(tm, ta1, x, ta1.positive_clauses, ta1.positive_clauses_inverted, ta1.negative_clauses, ta1.negative_clauses_inverted, ta1.positive_included_literals, ta1.positive_included_literals_inverted, ta1.negative_included_literals, ta1.negative_included_literals_inverted, ta1.positive_included_literals_sum, ta1.positive_included_literals_sum_clamp, ta1.negative_included_literals_sum, ta1.negative_included_literals_sum_clamp, ta1.positive_included_literals_idx, ta1.negative_included_literals_idx, true, index)
+    # Multiclass case
+
+    # 1. Predict
+    best_vote::Int64 = typemin(Int64)
+    pred_cls::ClassType = y # Default
+
+    # To implement exactly fit0, we need the predicted class.
+    # Note: Optimization - we can skip voting for y if we only care if y is max,
+    # but to get 'pred_cls', we need to scan all.
+
+    # Simple search
     @inbounds for (cls, ta) in tm.clauses
-        if cls !== y
-            feedback!(tm, ta, x, ta.negative_clauses, ta.negative_clauses_inverted, ta.positive_clauses, ta.positive_clauses_inverted, ta.negative_included_literals, ta.negative_included_literals_inverted, ta.positive_included_literals, ta.positive_included_literals_inverted, ta.negative_included_literals_sum, ta.negative_included_literals_sum_clamp, ta.positive_included_literals_sum, ta.positive_included_literals_sum_clamp, ta.negative_included_literals_idx, ta.positive_included_literals_idx, false, index)
+        p, n = vote(tm, ta, x)
+        v = p - n
+        if v > best_vote
+            best_vote = v
+            pred_cls = cls
         end
     end
+
+    # 2. Update
+    if pred_cls != y
+        # Strengthen Target
+        fit0!(tm, tm.clauses[y], x, 1)
+        # Weaken Predicted
+        fit0!(tm, tm.clauses[pred_cls], x, -1)
+    end
 end
-
-
-# function train!(tm::TMClassifier{ClassType}, x::TMInput, y::ClassType; index::Bool=false) where ClassType
-#     cls = rand([c for c in keys(tm.clauses) if c != y])
-#     target = tm.clauses[y]
-#     opposite = tm.clauses[cls]
-#     feedback!(tm, target, x, target.positive_clauses, target.positive_clauses_inverted, target.negative_clauses, target.negative_clauses_inverted, target.positive_included_literals, target.positive_included_literals_inverted, target.negative_included_literals, target.negative_included_literals_inverted, target.positive_included_literals_sum, target.positive_included_literals_sum_clamp, target.negative_included_literals_sum, target.negative_included_literals_sum_clamp, target.positive_included_literals_idx, target.negative_included_literals_idx, true, index)
-#     feedback!(tm, opposite, x, opposite.negative_clauses, opposite.negative_clauses_inverted, opposite.positive_clauses, opposite.positive_clauses_inverted, opposite.negative_included_literals, opposite.negative_included_literals_inverted, opposite.positive_included_literals, opposite.positive_included_literals_inverted, opposite.negative_included_literals_sum, opposite.negative_included_literals_sum_clamp, opposite.positive_included_literals_sum, opposite.positive_included_literals_sum_clamp, opposite.negative_included_literals_idx, opposite.positive_included_literals_idx, false, index)
-# end
-
-
-# function train!(tm::TMClassifier{ClassType}, x::TMInput, y::ClassType; index::Bool=false) where ClassType
-#     c::Int64 = typemin(Int64)
-#     cls::ClassType = typemin(ClassType)
-#     @inbounds for (class, ta) in tm.clauses
-#         if class !== y
-#             v::Int64 = vote(tm, ta, x, index=index)
-#             if v > c
-#                 c = v
-#                 cls = class
-#             end
-#         end
-#     end
-#     feedback!(tm, tm.clauses[y], x, tm.clauses[y].positive_clauses, tm.clauses[y].positive_clauses_inverted, tm.clauses[y].negative_clauses, tm.clauses[y].negative_clauses_inverted, tm.clauses[y].positive_included_literals, tm.clauses[y].positive_included_literals_inverted, tm.clauses[y].negative_included_literals, tm.clauses[y].negative_included_literals_inverted, tm.clauses[y].positive_included_literals_sum, tm.clauses[y].positive_included_literals_sum_clamp, tm.clauses[y].negative_included_literals_sum, tm.clauses[y].negative_included_literals_sum_clamp, tm.clauses[y].positive_included_literals_idx, tm.clauses[y].negative_included_literals_idx, true, index)
-#     feedback!(tm, tm.clauses[cls], x, tm.clauses[cls].negative_clauses, tm.clauses[cls].negative_clauses_inverted, tm.clauses[cls].positive_clauses, tm.clauses[cls].positive_clauses_inverted, tm.clauses[cls].negative_included_literals, tm.clauses[cls].negative_included_literals_inverted, tm.clauses[cls].positive_included_literals, tm.clauses[cls].positive_included_literals_inverted, tm.clauses[cls].negative_included_literals_sum, tm.clauses[cls].negative_included_literals_sum_clamp, tm.clauses[cls].positive_included_literals_sum, tm.clauses[cls].positive_included_literals_sum_clamp, tm.clauses[cls].negative_included_literals_idx, tm.clauses[cls].positive_included_literals_idx, false, index)
-# end
 
 
 function train!(tm::TMClassifier{ClassType}, X::Vector{TMInput}, Y::Vector{ClassType}; shuffle::Bool=true, index::Bool=false) where ClassType
@@ -510,7 +532,7 @@ function train!(tm::TMClassifier{ClassType}, x_train::Vector{TMInput}, y_train::
         density = round(sum(sum(x) for x in x_train) / (length(x_train[1]) * length(x_train)) * 100, digits=2)
         println("\nClasses: $(tm.classes_num), clauses: $(tm.clauses_num), T: $(tm.T), S: $(tm.S) (s: $(tm.s)), L: $(tm.L), LF: $(tm.LF), states_num: $(tm.state_max + 1), include_limit: $(tm.include_limit).")
         println("Input vector size: $(length(x_train[1])) bits, density: $(density)%, training dataset size: $(length(y_train)), testing dataset size: $(length(y_test)).")
-        println("Expected average clause literal density: $(round(tm.L / length(x_train[1]) * 100, digits=2))%. Using literals index: $(index).")
+        println("Using Deterministic Fit (CoTM fit0/evaluate0).")
         println("Running in $(nthreads()) threads. Accuracy over $(epochs) epochs:\n")
     end
     best_acc::Float64 = 0.0
@@ -536,15 +558,13 @@ function train!(tm::TMClassifier{ClassType}, x_train::Vector{TMInput}, y_train::
         multiplier = ifelse(ClassType == Bool, 1, 2)
         average_clause_density = round((literals_sum(tm) / (tm.classes_num * tm.clauses_num * multiplier)) / length(x_train[1]) * 100, digits=2)
         @printf("\n%s epochs done in %s. Best accuracy: %.2f%%.\n", epochs, elapsed, best_acc * 100)
-        println("Classes: $(tm.classes_num), clauses: $(tm.clauses_num), T: $(tm.T), S: $(tm.S) (s: $(tm.s)), L: $(tm.L), LF: $(tm.LF), states_num: $(tm.state_max + 1), include_limit: $(tm.include_limit).")
-        println("Input vector size: $(length(x_train[1])) bits, density: $(density)%, training dataset size: $(length(y_train)), testing dataset size: $(length(y_test)).")
         println("Average clause literal density: $(average_clause_density)%. Using literals index: $(index).\n")
     end
     return best_tms
 end
 
 
-@inline compile!(ta::TATeam) = ta.positive_clauses = ta.negative_clauses = ta.positive_clauses_inverted = ta.negative_clauses_inverted = nothing
+@inline compile!(ta::TATeam) = nothing # ta.positive_clauses = ta.negative_clauses = ta.positive_clauses_inverted = ta.negative_clauses_inverted = nothing
 
 function compile(tm::TMClassifier{<:Bool})
     tmc = deepcopy(tm)

@@ -56,7 +56,7 @@ CLAUSES = 20
 T = 20
 S = 200
 L = 150
-LF = 75
+LF = 0
 
 EPOCHS = 50
 
