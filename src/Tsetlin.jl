@@ -1,6 +1,6 @@
 module Tsetlin
 
-export TMInput, TMClassifier, train!, predict, accuracy, save, load
+export TMInput, TMClassifier, train!, train_and_monitor!, predict, accuracy, save, load
 
 using Dates
 using Random
@@ -353,6 +353,52 @@ function feedback!(tm::TMClassifier{<:Any, N}, ta::TATeam{StateType}, x::TMInput
                 end
                 aux_update(tm, ta, j, c, ci, l2, li2, literals2_sum, literals2_sum_clamp, l2_idx)
             end
+        end
+    end
+end
+
+
+function train_and_monitor!(tm::TMClassifier{ClassType}, x_train::Vector{TMInput}, y_train::Vector{ClassType}, x_test::Vector{TMInput}, y_test::Vector{ClassType}, epochs::Int64; test_every::Int64=10000, index::Bool=false) where ClassType
+    @printf("Time(s) | Epoch | Progress | Train Acc. | Test Acc.  | Best Acc.  | Fit Rate   | Test Rate\n")
+    
+    len = length(y_train)
+    total_samples = len * epochs
+    trained_count = 0
+    best_acc = 0.0
+    start_time = time()
+    
+    correct = Atomic{Int}(0)
+    
+    for epoch in 1:epochs
+        p = randperm(len)
+        for i in 1:test_every:len
+            limit = min(i + test_every - 1, len)
+            batch_idxs = view(p, i:limit)
+            batch_size = length(batch_idxs)
+            
+            t_start = time()
+            atomic_xchg!(correct, 0)
+            @threads for idx in batch_idxs
+                x, y = x_train[idx], y_train[idx]
+                if predict(tm, x, index=index) == y
+                    atomic_add!(correct, 1)
+                end
+                train!(tm, x, y, index=index)
+            end
+            t_fit = time() - t_start
+            
+            trained_count += batch_size
+            train_acc = correct[] / batch_size * 100
+
+            t_start = time()
+            acc = accuracy(predict(tm, x_test, index=index), y_test) * 100
+            t_test = time() - t_start
+
+            best_acc = max(best_acc, acc)
+
+            @printf("%7.1f | %5.3f | %7.1f%% | %10.1f | %10.1f | %10.1f | %10.0f | %10.0f\n",
+                time() - start_time, trained_count / len, trained_count / total_samples * 100,
+                train_acc, acc, best_acc, batch_size / t_fit, length(y_test) / t_test)
         end
     end
 end

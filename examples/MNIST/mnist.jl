@@ -1,10 +1,11 @@
 include("../../src/Tsetlin.jl")
 
+using Printf
 import Pkg
 [Base.find_package(p) === nothing && Pkg.add(p) for p in ["MLDatasets"]]
 
 using MLDatasets: MNIST, FashionMNIST
-using .Tsetlin: TMInput, TMClassifier, train!, predict, accuracy, save, load, unzip, booleanize, benchmark, compile
+using .Tsetlin: TMInput, TMClassifier, train!, train_and_monitor!, predict, accuracy, save, load, unzip, booleanize, benchmark, compile
 
 
 x_train, y_train = unzip([MNIST(:train)...])
@@ -53,17 +54,29 @@ LF = 75
 # L = 10
 # LF = 5
 
-EPOCHS = 1000
+EPOCHS = 20
+
+n_features = length(x_train[1])
+n_chunks = length(x_train[1].chunks)
+n_features_in_chunk = 64
+n_classes = length(unique(y_train))
+n_terms = CLAUSES * n_classes
+ta_clauses = floor(Int, CLAUSES / 2)
+chunks_bits_size = ceil(Int, n_features / 64) * 64
+automata_bytes = n_classes * 4 * chunks_bits_size * ta_clauses
+compiled_bytes = n_classes * 4 * n_chunks * ta_clauses * 8
+println("Config: n_features_in_chunk = $(n_features_in_chunk), n_chunks = $(n_chunks), n_terms = $(n_terms)")
+@printf("Model Size: Automata = %.2f MB, Weights = 0.00 MB, Compiled = %.2f MB\n", automata_bytes / 1024^2, compiled_bytes / 1024^2)
 
 # Training the TM model
-tm = TMClassifier(x_train[1], y_train, CLAUSES, T, S, L=L, LF=LF, states_num=256, include_limit=240)
-train!(tm, x_train, y_train, x_test, y_test, EPOCHS, index=false)
+tm = TMClassifier(x_train[1], y_train, CLAUSES, T, S, L=L, LF=LF, states_num=256, include_limit=128)
+train_and_monitor!(tm, x_train, y_train, x_test, y_test, EPOCHS, test_every=10000, index=false)
 
 save(tm, "/tmp/tm.tm")
-tm = load("/tmp/tm.tm")
-
-# Compiling model
-tmc = compile(tm)
-
-# Benchmark
-benchmark(tmc, x_test, y_test, 1000 * 2, warmup=true, index=false)
+# tm = load("/tmp/tm.tm")
+#
+# # Compiling model
+# tmc = compile(tm)
+#
+# # Benchmark
+# benchmark(tmc, x_test, y_test, 1000 * 2, warmup=true, index=false)
