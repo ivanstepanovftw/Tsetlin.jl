@@ -6,7 +6,7 @@ using Base.Threads
 import Pkg
 [Base.find_package(p) === nothing && Pkg.add(p) for p in ["MLDatasets"]]
 
-using MLDatasets: MNIST
+using MLDatasets: FashionMNIST
 using .Tsetlin: TMInput, TMClassifier, train!, train_and_monitor!, predict, accuracy, save, load, unzip, booleanize, benchmark, compile
 
 # --- ПАРАМЕТРЫ ШУМА ---
@@ -35,9 +35,9 @@ function apply_noise!(dataset::Vector{TMInput}, ratio::Float64)
     end
 end
 
-println("Loading MNIST...")
-x_train, y_train = unzip([MNIST(:train)...])
-x_test, y_test = unzip([MNIST(:test)...])
+println("Loading FashionMNIST...")
+x_train, y_train = unzip([FashionMNIST(:train)...])
+x_test, y_test = unzip([FashionMNIST(:test)...])
 
 # 4-bit booleanization
 println("Binarizing...")
@@ -52,13 +52,13 @@ apply_noise!(x_test, NOISE_RATIO)
 y_train = Int8.(y_train)
 y_test = Int8.(y_test)
 
-CLAUSES = 20
+CLAUSES = 200
 T = 20
 S = 200
 L = 150
 LF = 75
 
-EPOCHS = 50
+EPOCHS = 100
 
 n_features = length(x_train[1])
 n_chunks = length(x_train[1].chunks)
@@ -79,4 +79,4 @@ println("\n--- Starting Benchmark with NOISE ---")
 # Прогреваем JIT перед замером
 train!(tm, x_train[1], y_train[1])
 
-train_and_monitor!(tm, x_train, y_train, x_test, y_test, EPOCHS, test_every=10000, index=false)
+train_and_monitor!(tm, x_train, y_train, x_test, y_test, EPOCHS, test_every=100000, index=false)
