@@ -1,6 +1,6 @@
 module Tsetlin
 
-export TMInput, TMClassifier, train!, predict, accuracy, save, load, benchmark, compile, literals_sum
+export TMInput, TMClassifier, train!, predict, accuracy, save, load, benchmark, compile, literals_sum, booleanize, unzip
 
 using Dates
 using Random
@@ -11,6 +11,8 @@ using Printf: @printf
 Base.exit_on_sigint(false)
 
 unzip(a) = (getfield.(a, x) for x in fieldnames(eltype(a)))
+
+booleanize(x, ts...) = TMInput(vec(vec(x) .> reshape([ts...], 1, :)))
 
 # --- TMInput ---
 abstract type AbstractTMInput <: AbstractVector{Bool} end
@@ -149,16 +151,24 @@ end
 
 mutable struct TMClassifier{CT, TMType}
     classes_num::Int; clauses_num::Int; T::Int; S::Float64
+    s::Int; L::Int; LF::Int; state_max::Int; include_limit::Int
     const clauses::TMType
-    function TMClassifier(x::TMInput, Y::Vector, clauses_num::Int, T::Int, S::Number; states_num::Int=100)
+    function TMClassifier(x::TMInput, Y::Vector, clauses_num::Int, T::Int, S::Number; states_num::Int=100, kwargs...)
         CT = typeof(first(Y)); ST = UInt16
+        
+        # Pull values from kwargs if they exist, otherwise use defaults
+        L = get(kwargs, :L, 0)
+        LF = get(kwargs, :LF, 0)
+        include_limit = get(kwargs, :include_limit, 0)
+        state_max = states_num - 1
+        s = round(Int, length(x) / S) # Legacy s calculation
         if length(unique(Y)) <= 2 && (CT <: Integer || CT == Bool)
             cl = HTMTeam{ST}(x.len, clauses_num, T, states_num)
-            return new{CT, typeof(cl)}(2, clauses_num, T, Float64(S), cl)
+            return new{CT, typeof(cl)}(2, clauses_num, T, Float64(S), s, L, LF, state_max, include_limit, cl)
         else
             d = Dict{CT, HTMTeam{ST}}()
             for cls in unique(Y); d[cls] = HTMTeam{ST}(x.len, clauses_num, T, states_num); end
-            return new{CT, typeof(d)}(length(d), clauses_num, T, Float64(S), d)
+            return new{CT, typeof(d)}(length(d), clauses_num, T, Float64(S), s, L, LF, state_max, include_limit, d)
         end
     end
 end
@@ -235,6 +245,14 @@ function predict(tm::TMClassifier{CT, Dict{CT, HTMTeam{ST}}}, x::TMInput) where 
     return b_c
 end
 
+function predict(tm::TMClassifier{CT}, X::Vector{TMInput}; kwargs...) where CT
+    predicted = Vector{CT}(undef, length(X))
+    @threads for i in eachindex(X)
+        predicted[i] = predict(tm, X[i])
+    end
+    return predicted
+end
+
 train!(tm::TMClassifier{CT, HTMTeam{ST}}, x::TMInput, y) where {CT, ST} = train_single!(tm.clauses, x, Int(y), tm.S)
 
 function train!(tm::TMClassifier{CT, Dict{CT, HTMTeam{ST}}}, x::TMInput, y) where {CT, ST}
@@ -243,15 +261,46 @@ function train!(tm::TMClassifier{CT, Dict{CT, HTMTeam{ST}}}, x::TMInput, y) wher
     train_single!(tm.clauses[nc], x, 0, tm.S)
 end
 
-function train!(tm::TMClassifier, x_tr, y_tr, x_te, y_te, epochs; shuffle=true)
+function train!(tm::TMClassifier{CT}, x_train::Vector{TMInput}, y_train::Vector{CT}, x_test::Vector{TMInput}, y_test::Vector{CT}, epochs::Int; shuffle::Bool=true, verbose::Int=1, best_tms_size::Int=0, kwargs...) where CT
+    best_acc::Float64 = 0.0
+    best_tms = Tuple{TMClassifier, Float64}[]
+    
+    if verbose > 0
+        println("\nStarting training for $epochs epochs...")
+    end
+
     for e in 1:epochs
-        p = shuffle ? randperm(length(y_tr)) : eachindex(y_tr)
-        @threads for i in p; train!(tm, x_tr[i], y_tr[i]); end
-        preds = [predict(tm, x) for x in x_te]
-        acc = sum(preds .== y_te) / length(y_te)
-        @printf("Epoch %d: Acc: %.2f%%\n", e, acc*100)
+        training_time = @elapsed begin
+            p = shuffle ? randperm(length(y_train)) : eachindex(y_train)
+            @threads for i in p
+                train!(tm, x_train[i], y_train[i])
+            end
+        end
+        
+        testing_time = @elapsed begin
+            preds = predict(tm, x_test)
+            acc = accuracy(preds, y_test)
+        end
+        
+        if acc > best_acc
+            best_acc = acc
+        end
+        
+        if best_tms_size > 0
+            push!(best_tms, (deepcopy(tm), acc))
+            sort!(best_tms, by=last, rev=true)
+            if length(best_tms) > best_tms_size
+                pop!(best_tms)
+            end
+        end
+
+        if verbose > 0
+            @printf("#%d  Accuracy: %.2f%%  Best: %.2f%%  Training: %.3fs  Testing: %.3fs\n", e, acc * 100, best_acc * 100, training_time, testing_time)
+        end
+        
         acc >= 1.0 && break
     end
+    return best_tms
 end
 
 accuracy(p, y) = sum(p .== y) / length(y)
@@ -259,6 +308,8 @@ save(tm, f) = open(f, "w") do s; serialize(s, tm); end
 load(f) = open(f, "r") do s; deserialize(s); end
 compile(tm) = tm
 literals_sum(tm::HTMTeam) = count(x -> x > tm.state_thr, tm.states)
-benchmark(tm, X, Y, l; warmup=true) = (warmup && predict(tm, X[1:1]); t=@elapsed(for _ in 1:l; predict(tm, X); end); @printf("%.1f preds/sec\n", (length(X)*l)/t))
+literals_sum(tm::TMClassifier{CT, HTMTeam{ST}}) where {CT, ST} = literals_sum(tm.clauses)
+literals_sum(tm::TMClassifier{CT, Dict{CT, HTMTeam{ST}}}) where {CT, ST} = sum(literals_sum(c) for c in values(tm.clauses))
+benchmark(tm, X, Y, l; warmup=true, kwargs...) = (warmup && predict(tm, X[1:1]); t=@elapsed(for _ in 1:l; predict(tm, X); end); @printf("%.1f preds/sec\n", (length(X)*l)/t))
 
 end
