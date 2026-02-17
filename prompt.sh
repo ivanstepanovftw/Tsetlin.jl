@@ -54,7 +54,7 @@ function markfiles() {
 
 function prompt() {
     echo '# Tsetlin.jl'
-    marktree
+#    marktree
     markfiles
 #    markdiff
 }

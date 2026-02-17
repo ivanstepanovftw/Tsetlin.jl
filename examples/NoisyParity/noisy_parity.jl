@@ -29,4 +29,4 @@ tm = TMClassifier(x_train[1], y_train, 16, 1000, 32.1, states_num=100)
 
 # 3. Обучение
 println("Starting training on Noisy Parity...")
-train!(tm, x_train, y_train, x_test, y_test, 50)
+train!(tm, x_train, y_train, x_test, y_test, 1)
